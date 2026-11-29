@@ -134,15 +134,16 @@ impl SqlValue {
             SqlValue::Json(v) => v.clone(),
             SqlValue::Array(items) => Json::Array(items.iter().map(|v| v.encode_json()).collect()),
             SqlValue::Citext(s) => Json::String(s.clone()),
-            SqlValue::Vector(v) => Json::Array(
-                v.iter()
-                    .map(|f| {
-                        serde_json::Number::from_f64(*f as f64)
-                            .map(Json::Number)
-                            .unwrap_or(Json::Null)
-                    })
-                    .collect(),
-            ),
+            // Noosphere RVHN §8 "Kodierung (Task 14c)": standard base64 of the
+            // little-endian f32 bytes (1536 B -> 2048 chars for 384 dims) instead
+            // of a JSON array of f64-widened numbers (about 8 KB).
+            SqlValue::Vector(v) => {
+                let mut bytes = Vec::with_capacity(v.len() * 4);
+                for f in v {
+                    bytes.extend_from_slice(&f.to_le_bytes());
+                }
+                Json::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
             // hstore stores as a JSON object; hstore NULL values become JSON null.
             SqlValue::HStore(map) => Json::Object(
                 map.iter()
@@ -250,11 +251,7 @@ impl SqlValue {
                 SqlValue::Citext(value.as_str().ok_or_else(|| bad("citext"))?.to_string())
             }
             SqlType::Vector(dims) => {
-                let arr = value.as_array().ok_or_else(|| bad("vector"))?;
-                let mut out = Vec::with_capacity(arr.len());
-                for item in arr {
-                    out.push(json_as_f64(item).ok_or_else(|| bad("vector"))? as f32);
-                }
+                let out = decode_vector_json(value).ok_or_else(|| bad("vector"))?;
                 check_vector_dims(&out, *dims)?;
                 SqlValue::Vector(out)
             }
@@ -1017,16 +1014,42 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// pgvector text output: each component as the shortest digits that round-trip
+/// the f32 (`[0.1]`, not `[0.10000000149011612]`). Never an exponent, so extreme
+/// magnitudes (`1e-8`, `3.4e38`) print in full where pgvector would use one —
+/// deliberately open (Noosphere RVHN §8 "Kodierung (Task 14c)").
 fn format_vector(v: &[f32]) -> String {
     let mut out = String::from("[");
     for (i, f) in v.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format_float(*f as f64));
+        out.push_str(&format_float_f32(*f));
     }
     out.push(']');
     out
+}
+
+/// The stored JSON form of a vector (`encode_json`, Noosphere RVHN §8
+/// "Kodierung (Task 14c)"): a string of standard base64 over the little-endian
+/// f32 bytes, or the older JSON array of f64-widened numbers. `None` for a
+/// string that is not base64 or whose decoded length is not a multiple of 4.
+fn decode_vector_json(value: &Json) -> Option<Vec<f32>> {
+    match value {
+        Json::String(s) => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+            let (words, rest) = bytes.as_chunks::<4>();
+            if !rest.is_empty() {
+                return None;
+            }
+            Some(words.iter().map(|w| f32::from_le_bytes(*w)).collect())
+        }
+        _ => value
+            .as_array()?
+            .iter()
+            .map(|item| json_as_f64(item).map(|f| f as f32))
+            .collect(),
+    }
 }
 
 fn parse_vector_text(text: &str) -> Result<Vec<f32>> {
@@ -1531,6 +1554,64 @@ mod tests {
         let c = SqlValue::Text("(1,2)".into()).cast(&SqlType::Cube).unwrap();
         assert_eq!(c.to_text().unwrap(), "(1, 2)");
         assert!(SqlValue::Int4(1).cast(&SqlType::HStore).is_err());
+    }
+
+    // Noosphere RVHN §8 "Kodierung (Task 14c)": a vector is stored as base64 of
+    // its little-endian f32 bytes; the old f64 JSON array stays readable.
+    #[test]
+    fn a_vector_encodes_as_base64_f32_and_round_trips_bit_exact() {
+        let v = vec![0.1_f32, -3.4e38, f32::MIN_POSITIVE, 1.0 / 3.0];
+        let json = SqlValue::Vector(v.clone()).encode_json();
+        assert!(json.is_string(), "stored vector is not a string: {json}");
+        match SqlValue::decode_json(&json, &SqlType::Vector(Some(4))).unwrap() {
+            SqlValue::Vector(back) => {
+                let bits = |xs: &[f32]| xs.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&back), bits(&v));
+            }
+            other => panic!("not a vector: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_384_dim_vector_encodes_in_at_most_2050_bytes() {
+        // 384 * 4 = 1536 bytes -> 2048 base64 characters + 2 quotes.
+        let v: Vec<f32> = (0..384).map(|i| (i as f32 * 0.37).sin()).collect();
+        let len = serde_json::to_vec(&SqlValue::Vector(v).encode_json())
+            .unwrap()
+            .len();
+        eprintln!("stored vector bytes {len}");
+        assert!(len <= 2050, "stored vector bytes {len}");
+    }
+
+    #[test]
+    fn an_old_vector_array_still_decodes() {
+        // The form written before RVHN task 14c: each f32 widened to f64.
+        let old = serde_json::json!([0.10000000149011612, 1.0, -2.5]);
+        match SqlValue::decode_json(&old, &SqlType::Vector(Some(3))).unwrap() {
+            SqlValue::Vector(back) => assert_eq!(back, [0.1_f32, 1.0, -2.5]),
+            other => panic!("not a vector: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vector_string_that_is_not_f32_bytes_is_refused() {
+        let ty = SqlType::Vector(None);
+        // Not base64.
+        assert!(SqlValue::decode_json(&Json::String("not base64!".into()), &ty).is_err());
+        // Valid base64, but 3 decoded bytes: not a multiple of 4.
+        let three = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]);
+        assert!(SqlValue::decode_json(&Json::String(three), &ty).is_err());
+    }
+
+    #[test]
+    fn a_vector_prints_as_float4() {
+        // pgvector prints each component as the shortest float4 digits:
+        // SELECT '[0.1]'::vector => [0.1]; '[0.33333334,-2.5,1]' likewise.
+        assert_eq!(SqlValue::Vector(vec![0.1]).to_text().unwrap(), "[0.1]");
+        assert_eq!(
+            SqlValue::Vector(vec![1.0 / 3.0, -2.5, 1.0]).to_text().unwrap(),
+            "[0.33333334,-2.5,1]"
+        );
     }
 }
 
