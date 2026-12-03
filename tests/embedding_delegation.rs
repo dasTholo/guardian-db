@@ -185,7 +185,7 @@ async fn directory_delegate_discovers_and_delegates() {
     let (requester, executor, _) = pair("m").await;
     // Seed the requester's directory with the executor's advertised vector.
     let directory = Arc::new(CapabilityDirectory::new());
-    let mut sampler = guardian_db::compute::TelemetrySampler::new();
+    let mut sampler = guardian_db::compute::TelemetrySampler::new().expect("sampler");
     let vector = sampler.sample(
         executor.endpoint.id(),
         &executor.handler,

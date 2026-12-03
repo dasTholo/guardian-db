@@ -380,7 +380,8 @@ impl ComputeProtocolHandler {
             // CPU delta: sysinfo computes usage between two refreshes, so a
             // virgin System would report 0% on the first probe.
             probe_system: Arc::new(parking_lot::Mutex::new({
-                let mut system = sysinfo::System::new();
+                let mut system = sysinfo::System::new()
+                    .map_err(|e| TaskError::Runtime(format!("sysinfo: {e}")))?;
                 system.refresh_cpu_usage();
                 system.refresh_memory();
                 system

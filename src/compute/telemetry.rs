@@ -90,11 +90,12 @@ pub struct TelemetrySampler {
 }
 
 impl TelemetrySampler {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        Self {
-            system: sysinfo::System::new(),
-        }
+    /// Fails where sysinfo cannot initialise a `System` (sysinfo 0.40 made
+    /// `System::new` fallible).
+    pub fn new() -> Result<Self, sysinfo::Error> {
+        Ok(Self {
+            system: sysinfo::System::new()?,
+        })
     }
 
     /// Takes one sample, merging machine facts with the executor's live
@@ -203,6 +204,7 @@ impl CapabilityGossip {
         bootstrap: Vec<NodeId>,
         config: TelemetryConfig,
     ) -> Result<Self, String> {
+        let mut sampler = TelemetrySampler::new().map_err(|e| format!("telemetry sampler: {e}"))?;
         let topic = gossip
             .subscribe(capability_topic_id(), bootstrap)
             .await
@@ -248,7 +250,6 @@ impl CapabilityGossip {
         let publisher = {
             let sender = sender.clone();
             tokio::spawn(async move {
-                let mut sampler = TelemetrySampler::new();
                 let mut last_published: Option<CapabilityVector> = None;
                 let mut last_publish_at = Instant::now();
                 let mut ticker = tokio::time::interval(config.sample_interval);
@@ -486,7 +487,7 @@ mod tests {
         )
         .expect("handler");
         let cfg = TelemetryConfig::default();
-        let mut sampler = TelemetrySampler::new();
+        let mut sampler = TelemetrySampler::new().expect("sampler");
         let v = sampler.sample(test_node_id(), &handler, &cfg);
 
         assert!(v.cpu_cores > 0);
@@ -507,7 +508,7 @@ mod tests {
             on_battery: Some(true),
             ..TelemetryConfig::default()
         };
-        let mut sampler = TelemetrySampler::new();
+        let mut sampler = TelemetrySampler::new().expect("sampler");
         let v = sampler.sample(test_node_id(), &handler, &cfg);
         assert!(v.on_battery);
         assert_eq!(v.max_concurrent, 0, "battery nodes advertise no capacity");
