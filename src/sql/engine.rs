@@ -2657,11 +2657,14 @@ fn collect_tf(tf: &sqlparser::ast::TableFactor, out: &mut NameOut) {
 }
 
 fn collect_expr(e: &sqlparser::ast::Expr, out: &mut NameOut) {
-    use sqlparser::ast::Expr;
+    use sqlparser::ast::{Expr, InTarget};
     match e {
         Expr::Subquery(q)
         | Expr::Exists { subquery: q, .. }
-        | Expr::InSubquery { subquery: q, .. } => collect_query(q, out),
+        | Expr::In {
+            target: InTarget::Subquery(q),
+            ..
+        } => collect_query(q, out),
         Expr::BinaryOp { left, right, .. } => {
             collect_expr(left, out);
             collect_expr(right, out);
@@ -2678,7 +2681,11 @@ fn collect_expr(e: &sqlparser::ast::Expr, out: &mut NameOut) {
             collect_expr(low, out);
             collect_expr(high, out);
         }
-        Expr::InList { expr, list, .. } => {
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } => {
             collect_expr(expr, out);
             for e in list {
                 collect_expr(e, out);

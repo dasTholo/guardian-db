@@ -38,7 +38,7 @@ use crate::sql::store::RowValues;
 use crate::sql::udf::TriggerInvocation;
 use sqlparser::ast::{
     CreateTrigger, DeferrableInitial, DropTrigger, Expr, Ident, TriggerEvent, TriggerObject,
-    TriggerObjectKind, TriggerPeriod, TriggerReferencingType,
+    InTarget, TriggerObjectKind, TriggerPeriod, TriggerReferencingType,
 };
 use std::collections::BTreeSet;
 
@@ -541,9 +541,12 @@ fn validate_when_expr(expr: &Expr, table: &Table, refs: &mut WhenRefs) -> Result
                 )),
             }
         }
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
-            Err(unsupported("subqueries in trigger WHEN conditions"))
-        }
+        Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::In {
+            target: InTarget::Subquery(_),
+            ..
+        } => Err(unsupported("subqueries in trigger WHEN conditions")),
         Expr::BinaryOp { left, right, .. } => {
             validate_when_expr(left, table, refs)?;
             validate_when_expr(right, table, refs)
@@ -577,8 +580,10 @@ fn validate_when_expr(expr: &Expr, table: &Table, refs: &mut WhenRefs) -> Result
             validate_when_expr(low, table, refs)?;
             validate_when_expr(high, table, refs)
         }
-        Expr::InList {
-            expr: inner, list, ..
+        Expr::In {
+            expr: inner,
+            target: InTarget::List(list),
+            ..
         } => {
             validate_when_expr(inner, table, refs)?;
             for e in list {

@@ -55,7 +55,8 @@ use crate::sql::store::RowValues;
 use sqlparser::ast::{
     ArgMode, CreateFunction, CreateFunctionBody, DataType, DropFunction, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
-    FunctionReturnType, Ident, OnConflictAction, OnInsert, OperateFunctionArg, Query, Select,
+    FunctionReturnType, Ident, InTarget, OnConflictAction, OnInsert, OperateFunctionArg, Query,
+    Select,
     SelectItem, SetExpr, Statement, TableWithJoins, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
@@ -1383,8 +1384,10 @@ fn substitute_expr(expr: &Expr, env: &PlBindings) -> Expr {
             **low = substitute_expr(low, env);
             **high = substitute_expr(high, env);
         }
-        Expr::InList {
-            expr: inner, list, ..
+        Expr::In {
+            expr: inner,
+            target: InTarget::List(list),
+            ..
         } => {
             **inner = substitute_expr(inner, env);
             for item in list.iter_mut() {
@@ -1422,7 +1425,11 @@ fn substitute_expr(expr: &Expr, env: &PlBindings) -> Expr {
             }
         }
         Expr::Function(func) => substitute_function(func, env),
-        Expr::InSubquery { expr: inner, .. } => {
+        Expr::In {
+            expr: inner,
+            target: InTarget::Subquery(_),
+            ..
+        } => {
             **inner = substitute_expr(inner, env);
         }
         _ => {}

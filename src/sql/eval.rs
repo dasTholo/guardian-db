@@ -11,7 +11,7 @@ use crate::sql::funcs;
 use crate::sql::names::ident_name;
 use sqlparser::ast::{
     BinaryOperator, DateTimeField, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    UnaryOperator, Value,
+    InTarget, UnaryOperator, Value,
 };
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -113,15 +113,17 @@ impl Exec {
                 low,
                 high,
             } => self.eval_between(expr, *negated, low, high, frames, aggs),
-            Expr::InList {
+            Expr::In {
                 expr,
-                list,
+                target: InTarget::List(list),
                 negated,
+                global: false,
             } => self.eval_in_list(expr, list, *negated, frames, aggs),
-            Expr::InSubquery {
+            Expr::In {
                 expr,
-                subquery,
+                target: InTarget::Subquery(subquery),
                 negated,
+                global: false,
             } => self.eval_in_subquery(expr, subquery, *negated, frames),
             Expr::Like {
                 negated,

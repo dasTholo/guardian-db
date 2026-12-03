@@ -7,7 +7,7 @@ use crate::sql::funcs;
 use crate::sql::names::{ident_name, object_name_parts, split_schema_table};
 use crate::sql::row::{FieldRef, RowSchema, RowSet, Tuple};
 use sqlparser::ast::{
-    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Join,
+    Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget, Join,
     JoinConstraint, JoinOperator, LimitClause, OrderBy, OrderByKind, OrderByOptions, OrderBySort,
     Query, Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins,
 };
@@ -993,18 +993,24 @@ impl Exec {
             return Ok(cross_join(left, right));
         }
         let combined_schema = left.schema.concat(&right.schema);
-        let predicate = constraint.and_then(|c| match c {
-            JoinConstraint::On(e) => Some(JoinPredicate::On(Box::new(e.clone()))),
-            JoinConstraint::Using(cols) => Some(JoinPredicate::Using(
+        let predicate = match constraint {
+            Some(JoinConstraint::On(e)) => Some(JoinPredicate::On(Box::new(e.clone()))),
+            Some(JoinConstraint::Using(cols)) => Some(JoinPredicate::Using(
                 cols.iter()
                     .filter_map(|c| c.0.last())
                     .filter_map(|p| p.as_ident())
                     .map(ident_name)
                     .collect(),
             )),
-            JoinConstraint::Natural => Some(JoinPredicate::Natural),
-            JoinConstraint::None => None,
-        });
+            Some(JoinConstraint::Natural) => Some(JoinPredicate::Natural),
+            Some(JoinConstraint::None) | None => None,
+            // `USING (...) AS alias` (sqlparser 0.64 AST node): not supported.
+            Some(other @ JoinConstraint::UsingAlias(..)) => {
+                return Err(SqlError::FeatureNotSupported(format!(
+                    "join constraint not supported: {other:?}"
+                )));
+            }
+        };
 
         let mut rows = Vec::new();
         let right_width = right.schema.len();
@@ -2012,7 +2018,10 @@ impl Exec {
             Expr::IsNull(_)
             | Expr::IsNotNull(_)
             | Expr::Between { .. }
-            | Expr::InList { .. }
+            | Expr::In {
+                target: InTarget::List(_),
+                ..
+            }
             | Expr::Like { .. }
             | Expr::ILike { .. }
             | Expr::Exists { .. }
@@ -2559,7 +2568,10 @@ fn expr_references(e: &Expr, name: &str) -> bool {
     walk_expr(e, &mut |inner| {
         if let Expr::Subquery(q)
         | Expr::Exists { subquery: q, .. }
-        | Expr::InSubquery { subquery: q, .. } = inner
+        | Expr::In {
+            target: InTarget::Subquery(q),
+            ..
+        } = inner
             && query_references(q, name)
         {
             found = true;
@@ -2982,7 +2994,7 @@ fn qualified_wildcard_table(kind: &sqlparser::ast::SelectItemQualifiedWildcardKi
 
 /// Recursively visit sub-expressions (shallow set sufficient for aggregate /
 /// window / subquery detection in scalar trees; subqueries themselves are not
-/// descended into — callers handle `Subquery`/`Exists`/`InSubquery` nodes).
+/// descended into — callers handle `Subquery`/`Exists`/`IN (subquery)` nodes).
 pub(crate) fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(expr);
     match expr {
@@ -3001,7 +3013,11 @@ pub(crate) fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
         | Expr::IsUnknown(expr)
         | Expr::IsNotUnknown(expr)
         | Expr::Collate { expr, .. }
-        | Expr::InSubquery { expr, .. }
+        | Expr::In {
+            expr,
+            target: InTarget::Subquery(_),
+            ..
+        }
         | Expr::Cast { expr, .. } => walk_expr(expr, f),
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
             walk_expr(a, f);
@@ -3014,7 +3030,11 @@ pub(crate) fn walk_expr(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
             walk_expr(low, f);
             walk_expr(high, f);
         }
-        Expr::InList { expr, list, .. } => {
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } => {
             walk_expr(expr, f);
             for e in list {
                 walk_expr(e, f);

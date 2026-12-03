@@ -172,8 +172,18 @@ impl Exec {
         // Conflict handling target columns.
         let conflict_target: Option<Vec<String>> = match &insert.on {
             Some(OnInsert::OnConflict(oc)) => match &oc.conflict_target {
-                Some(sqlparser::ast::ConflictTarget::Columns(cols)) => {
-                    Some(cols.iter().map(ident_name).collect())
+                Some(sqlparser::ast::ConflictTarget::Columns {
+                    columns,
+                    predicate: None,
+                }) => Some(columns.iter().map(ident_name).collect()),
+                // `ON CONFLICT (cols) WHERE index_predicate` (parsed since
+                // sqlparser 0.64): partial-index arbiters are not supported.
+                Some(sqlparser::ast::ConflictTarget::Columns {
+                    predicate: Some(p), ..
+                }) => {
+                    return Err(SqlError::FeatureNotSupported(format!(
+                        "ON CONFLICT target with WHERE predicate not supported: {p}"
+                    )));
                 }
                 _ => None,
             },
