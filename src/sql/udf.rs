@@ -56,8 +56,7 @@ use sqlparser::ast::{
     ArgMode, CreateFunction, CreateFunctionBody, DataType, DropFunction, Expr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, FunctionBehavior, FunctionCalledOnNull,
     FunctionReturnType, Ident, InTarget, OnConflictAction, OnInsert, OperateFunctionArg, Query,
-    Select,
-    SelectItem, SetExpr, Statement, TableWithJoins, Value,
+    Select, SelectItem, SetExpr, Statement, TableWithJoins, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
