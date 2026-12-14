@@ -53,6 +53,13 @@ pub struct ClientConfig {
     #[serde(default)]
     pub relays: Vec<RelaySpec>,
 
+    /// The name resolution of the endpoint (noosphere `PT` §3.1): iroh asks it for
+    /// every relay host, again at every attempt, so a check of the addresses behind
+    /// a name sits here. `None` in every preset: iroh takes the system's. Not
+    /// serialized — a resolver is no configuration value.
+    #[serde(skip)]
+    pub dns_resolver: Option<iroh::dns::DnsResolver>,
+
     /// Iroh networking settings.
     pub network: NetworkConfig,
 
@@ -137,6 +144,7 @@ impl Default for ClientConfig {
             enable_discovery_n0: true,   // Discovery via Pkarr/DNS.
             enable_discovery_mdns: true, // Local discovery.
             relays: Vec::new(),
+            dns_resolver: None,
             network: NetworkConfig::default(),
             storage: StorageConfig::default(),
             gossip: GossipConfig::default(),
@@ -158,6 +166,7 @@ impl ClientConfig {
             enable_discovery_n0: false,  // Disabled for local dev.
             enable_discovery_mdns: true, // Local discovery only.
             relays: Vec::new(),
+            dns_resolver: None,
             network: NetworkConfig::development(),
             storage: StorageConfig::development(),
             gossip: GossipConfig::development(),
@@ -177,6 +186,7 @@ impl ClientConfig {
             enable_discovery_n0: true,   // Global discovery via n0.computer.
             enable_discovery_mdns: true, // Local discovery as well.
             relays: Vec::new(),
+            dns_resolver: None,
             network: NetworkConfig::production(),
             storage: StorageConfig::production(),
             gossip: GossipConfig::production(),
@@ -196,6 +206,7 @@ impl ClientConfig {
             enable_discovery_n0: false,
             enable_discovery_mdns: false,
             relays: Vec::new(),
+            dns_resolver: None,
             network: NetworkConfig::testing(),
             storage: StorageConfig::testing(),
             gossip: GossipConfig::testing(),

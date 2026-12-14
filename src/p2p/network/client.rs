@@ -700,6 +700,57 @@ mod tests {
         assert!(config.enable_discovery_mdns, "production keeps local discovery");
     }
 
+    /// Answers every name with one fixed address.
+    #[derive(Debug, Clone)]
+    struct OneAddress(std::net::Ipv4Addr);
+
+    type Found<T> = std::result::Result<iroh::dns::BoxIter<T>, iroh::dns::DnsError>;
+    type Answer<T> = std::pin::Pin<Box<dyn Future<Output = Found<T>> + Send>>;
+
+    impl iroh::dns::Resolver for OneAddress {
+        fn lookup_ipv4(&self, _: String) -> Answer<std::net::Ipv4Addr> {
+            let one = self.0;
+            Box::pin(async move { Ok(Box::new(std::iter::once(one)) as iroh::dns::BoxIter<_>) })
+        }
+        fn lookup_ipv6(&self, _: String) -> Answer<std::net::Ipv6Addr> {
+            Box::pin(async { Ok(Box::new(std::iter::empty()) as iroh::dns::BoxIter<_>) })
+        }
+        fn lookup_txt(&self, _: String) -> Answer<iroh::dns::TxtRecordData> {
+            Box::pin(async { Ok(Box::new(std::iter::empty()) as iroh::dns::BoxIter<_>) })
+        }
+        fn clear_cache(&self) {}
+        fn reset(&self) -> Box<dyn iroh::dns::Resolver> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// The endpoint resolves through the resolver its caller brought, and no preset
+    /// brings one.
+    #[tokio::test]
+    async fn the_endpoint_resolves_through_the_callers_resolver() {
+        for preset in [
+            ClientConfig::default(),
+            ClientConfig::development(),
+            ClientConfig::production(),
+            ClientConfig::testing(),
+            ClientConfig::offline(),
+        ] {
+            assert!(preset.dns_resolver.is_none());
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let one = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        let mut config = ClientConfig::testing();
+        config.data_store_path = Some(dir.path().to_path_buf());
+        config.dns_resolver = Some(iroh::dns::DnsResolver::custom(OneAddress(one)));
+        let client = IrohClient::new(config).await.unwrap();
+        let endpoint = client.backend().get_endpoint().await.unwrap();
+        let endpoint = endpoint.read().await;
+        let dns = endpoint.as_ref().unwrap().dns_resolver().unwrap();
+        let limit = std::time::Duration::from_secs(5);
+        let found = dns.lookup_ipv4("relay.example", limit).await.unwrap();
+        assert_eq!(found.collect::<Vec<_>>(), [std::net::IpAddr::V4(one)]);
+    }
+
     /// Binds a discovery-free node with `bind_port` and returns the endpoint's
     /// bound sockets. The `TempDir` goes back too: dropping it early would delete
     /// the store under the running node.

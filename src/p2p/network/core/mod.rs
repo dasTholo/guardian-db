@@ -713,6 +713,11 @@ impl IrohBackend {
                 })?,
             _ => builder,
         };
+        // The caller's own name resolution, if it brought one; else the preset's.
+        let builder = match &self.config.dns_resolver {
+            Some(resolver) => builder.dns_resolver(resolver.clone()),
+            None => builder,
+        };
         let endpoint = builder
             .secret_key(self.secret_key.clone())
             .bind()
