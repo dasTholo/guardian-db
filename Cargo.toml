@@ -152,6 +152,8 @@ iroh-gossip = "0.103"
 iroh-docs = "0.101"
 iroh-mdns-address-lookup = "0.6"
 iroh-relay = { version = "1.7", optional = true, features = ["server"] } # `test-services`
+# Named for `ClientConfig::crypto_provider`; no default features, which would pull aws-lc-rs.
+rustls = { version = "0.23", default-features = false }
 
 # Storage & caching
 redb = "4.6"

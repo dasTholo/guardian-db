@@ -751,6 +751,34 @@ mod tests {
         assert_eq!(found.collect::<Vec<_>>(), [std::net::IpAddr::V4(one)]);
     }
 
+    /// The endpoint offers the key exchange groups of the provider its caller brought and no
+    /// other, and no preset brings one. `X25519` alone, because it is not iroh's own first choice.
+    #[tokio::test]
+    async fn the_endpoint_offers_the_groups_of_the_callers_provider() {
+        for preset in [
+            ClientConfig::default(),
+            ClientConfig::development(),
+            ClientConfig::production(),
+            ClientConfig::testing(),
+            ClientConfig::offline(),
+        ] {
+            assert!(preset.crypto_provider.is_none());
+        }
+        let mut one = rustls::crypto::CryptoProvider::clone(&iroh::tls::default_provider());
+        one.kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = ClientConfig::testing();
+        config.data_store_path = Some(dir.path().to_path_buf());
+        config.crypto_provider = Some(std::sync::Arc::new(one));
+        let client = IrohClient::new(config).await.unwrap();
+        let endpoint = client.backend().get_endpoint().await.unwrap();
+        let endpoint = endpoint.read().await;
+        let offered = endpoint.as_ref().unwrap().tls_config().crypto_provider();
+        let names: Vec<_> = offered.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names, [rustls::NamedGroup::X25519]);
+    }
+
     /// Binds a discovery-free node with `bind_port` and returns the endpoint's
     /// bound sockets. The `TempDir` goes back too: dropping it early would delete
     /// the store under the running node.

@@ -718,6 +718,12 @@ impl IrohBackend {
             Some(resolver) => builder.dns_resolver(resolver.clone()),
             None => builder,
         };
+        // The caller's own crypto provider, if it brought one; else iroh's. Either
+        // preset of the builder takes it.
+        let builder = match &self.config.crypto_provider {
+            Some(provider) => builder.crypto_provider(provider.clone()),
+            None => builder,
+        };
         let endpoint = builder
             .secret_key(self.secret_key.clone())
             .bind()

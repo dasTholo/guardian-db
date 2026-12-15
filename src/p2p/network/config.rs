@@ -60,6 +60,15 @@ pub struct ClientConfig {
     #[serde(skip)]
     pub dns_resolver: Option<iroh::dns::DnsResolver>,
 
+    /// The TLS crypto provider of the endpoint (noosphere `PQ` F2), and with it the
+    /// key exchange groups it offers. It governs all TLS of the endpoint: the
+    /// connections to peers, and the HTTPS to relays and pkarr, so a relay whose TLS
+    /// end lacks every group of it is not reached. `None` — iroh decides; the
+    /// requirement is the caller's. `None` in every preset. Not serialized — a
+    /// provider is no configuration value.
+    #[serde(skip)]
+    pub crypto_provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
+
     /// Iroh networking settings.
     pub network: NetworkConfig,
 
@@ -145,6 +154,7 @@ impl Default for ClientConfig {
             enable_discovery_mdns: true, // Local discovery.
             relays: Vec::new(),
             dns_resolver: None,
+            crypto_provider: None,
             network: NetworkConfig::default(),
             storage: StorageConfig::default(),
             gossip: GossipConfig::default(),
@@ -167,6 +177,7 @@ impl ClientConfig {
             enable_discovery_mdns: true, // Local discovery only.
             relays: Vec::new(),
             dns_resolver: None,
+            crypto_provider: None,
             network: NetworkConfig::development(),
             storage: StorageConfig::development(),
             gossip: GossipConfig::development(),
@@ -187,6 +198,7 @@ impl ClientConfig {
             enable_discovery_mdns: true, // Local discovery as well.
             relays: Vec::new(),
             dns_resolver: None,
+            crypto_provider: None,
             network: NetworkConfig::production(),
             storage: StorageConfig::production(),
             gossip: GossipConfig::production(),
@@ -207,6 +219,7 @@ impl ClientConfig {
             enable_discovery_mdns: false,
             relays: Vec::new(),
             dns_resolver: None,
+            crypto_provider: None,
             network: NetworkConfig::testing(),
             storage: StorageConfig::testing(),
             gossip: GossipConfig::testing(),
