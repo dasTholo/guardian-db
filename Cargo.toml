@@ -113,86 +113,86 @@ test-services = ["dep:iroh-relay"]
 [dependencies]
 
 # Async runtime & concurrency
-async-trait = "0.1.92"
-async-stream = "0.3.6"
-futures = "0.3.34"
-futures-lite = "2.7.0"
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-stream = "0.1.19"
-tokio-util = "0.7.20"
-parking_lot = "0.13.0"
+async-trait = "0.1"
+async-stream = "0.3"
+futures = "0.3"
+futures-lite = "2.7"
+tokio = { version = "1.54", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = "0.7"
+parking_lot = "0.13"
 
 # Serialization & encoding
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-ciborium = "0.2.2" # CBOR (manifests, access lists)
-postcard = { version = "1.2.0", features = ["use-std"] }
-base64 = "0.23.1"
-hex = "0.4.3"
-byteorder = "1.5.1"
-bytes = "1.12.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ciborium = "0.2" # CBOR (manifests, access lists)
+postcard = { version = "1.2", features = ["use-std"] }
+base64 = "0.23"
+hex = "0.4"
+byteorder = "1.5"
+bytes = "1.12"
 
 # Cryptography & hashing 
-blake3 = "1.8.9"
-ed25519-dalek = { version = "3.0.0", features = ["serde"] }
-rand = "0.10.4"
-zeroize = "1.9.2"
-sha1 = { version = "0.11.0", optional = true }          # `sql` builtins (digest/hmac functions)
-sha2 = { version = "0.11.3", optional = true }          # `sql`
-md-5 = { version = "0.11.0", optional = true }          # `sql`
-hmac = { version = "0.13.0", optional = true }          # `sql`
-bcrypt = { version = "0.19.3", optional = true }        # `sql` (crypt/bcrypt)
-chacha20poly1305 = { version = "0.11.0", optional = true } # `encryption` (XChaCha20-Poly1305 codec + keystore)
+blake3 = "1.8"
+ed25519-dalek = { version = "3.0", features = ["serde"] }
+rand = "0.10"
+zeroize = "1.9"
+sha1 = { version = "0.11", optional = true }          # `sql` builtins (digest/hmac functions)
+sha2 = { version = "0.11", optional = true }          # `sql`
+md-5 = { version = "0.11", optional = true }          # `sql`
+hmac = { version = "0.13", optional = true }          # `sql`
+bcrypt = { version = "0.19", optional = true }        # `sql` (crypt/bcrypt)
+chacha20poly1305 = { version = "0.11", optional = true } # `encryption` (XChaCha20-Poly1305 codec + keystore)
 
 # P2P networking (Iroh)
-iroh = "1.6.0"
-iroh-io = "0.6.2"
-iroh-blobs = "0.105.0"
-iroh-gossip = "0.103.0"
-iroh-docs = "0.101.0"
-iroh-mdns-address-lookup = "0.6.1"
-iroh-relay = { version = "1.6.0", optional = true, features = ["server"] } # `test-services`
+iroh = "1.7"
+iroh-io = "0.6"
+iroh-blobs = "0.105"
+iroh-gossip = "0.103"
+iroh-docs = "0.101"
+iroh-mdns-address-lookup = "0.6"
+iroh-relay = { version = "1.7", optional = true, features = ["server"] } # `test-services`
 
 # Storage & caching
-redb = "4.6.0"
-lru = "0.19.2"
-zstd = "0.14.5"
-tempfile = "3.27.0"
+redb = "4.6"
+lru = "0.19"
+zstd = "0.14"
+tempfile = "3.27"
 
 # Observability
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-opentelemetry = "0.33.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+opentelemetry = "0.33"
 
 # Errors, time, IDs & misc
-thiserror = "2.0.21"
-chrono = { version = "0.4.45", features = ["serde"] }
+thiserror = "2.0"
+chrono = { version = "0.4", features = ["serde"] }
 # v4 is base: the p2p core calls Uuid::new_v4() ungated; it used to be enabled
 # only transitively (moka via hickory-resolver 0.26.1). Measured on the lock: no
 # other crate of the graph depends on uuid any more, so this line is its only source.
-uuid = { version = "1.29.3", features = ["serde", "v4"] }
-fastrand = "2.5.0" # non-crypto RNG (jitter/backoff)
+uuid = { version = "1.29", features = ["serde", "v4"] }
+fastrand = "2.5" # non-crypto RNG (jitter/backoff)
 
 # Terminal UI: `sentinel`
-ratatui = "0.30.2"
-ratatui-image = { version = "11.1.0", optional = true, default-features = false, features = ["crossterm"] }
-image = { version = "0.25.10", optional = true, default-features = false, features = ["png"] }
+ratatui = "0.30"
+ratatui-image = { version = "11.1", optional = true, default-features = false, features = ["crossterm"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 # ODM: `odm`
-guardian-db-derive = { version = "0.17.0", path = "guardian-db-derive", optional = true }
+guardian-db-derive = { version = "0.17", path = "guardian-db-derive", optional = true }
 
 # SQL engine: `sql`
-sqlparser = { version = "0.64.0", optional = true }
-rust_decimal = { version = "1.43.0", features = ["serde"], optional = true }
-unicode-normalization = { version = "0.1.26", optional = true }
-rust-stemmers = { version = "1.2.0", optional = true }
+sqlparser = { version = "0.64", optional = true }
+rust_decimal = { version = "1.43", features = ["serde"], optional = true }
+unicode-normalization = { version = "0.1", optional = true }
+rust-stemmers = { version = "1.2", optional = true }
 
 # HTTP servers & clients
-pgwire = { version = "0.42.3", optional = true } # `pgwire` (Postgres wire server)
-axum = { version = "0.8.9", optional = true, features = ["ws"] } # `supabase`
-tower = { version = "0.5.3", optional = true, features = ["util"] } # `supabase`
-graphql-parser = { version = "0.4.1", optional = true } # `supabase` (/graphql/v1)
-reqwest = { version = "0.13.5", optional = true, default-features = false, features = [
+pgwire = { version = "0.42", optional = true } # `pgwire` (Postgres wire server)
+axum = { version = "0.8", optional = true, features = ["ws"] } # `supabase`
+tower = { version = "0.5", optional = true, features = ["util"] } # `supabase`
+graphql-parser = { version = "0.4", optional = true } # `supabase` (/graphql/v1)
+reqwest = { version = "0.13", optional = true, default-features = false, features = [
     "rustls",
     "stream",
     "json",
@@ -201,26 +201,26 @@ reqwest = { version = "0.13.5", optional = true, default-features = false, featu
 
 # Guardian Compute (WASM): `compute*`
 # wasmtime 51 measured 2026-12-03: builds with ort =2.0.0-rc.10, the version wasmtime-wasi-nn 51.0.0 asks for.
-wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "cranelift"], optional = true }
-sysinfo = { version = "0.40.5", optional = true }       # capacity telemetry
-wasmtime-wasi-nn = { version = "51.0.0", default-features = false, features = ["onnx-download"], optional = true } # `compute-nn`
+wasmtime = { version = "51.0", default-features = false, features = ["runtime", "cranelift"], optional = true }
+sysinfo = { version = "0.40", optional = true }       # capacity telemetry
+wasmtime-wasi-nn = { version = "51.0", default-features = false, features = ["onnx-download"], optional = true } # `compute-nn`
 ort = { version = "=2.0.0-rc.10", default-features = false, optional = true }  # `compute-nn` (ONNX Runtime; wasmtime-wasi-nn 51.0.0 asks for `ort ^2.0.0-rc.10`, measured 2026-12-03)
-tokenizers = { version = "0.23.2", default-features = false, features = ["onig"], optional = true } # `embedding-onnx`
+tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true } # `embedding-onnx`
 
 # Vector search: `vector-index`
-hnsw_rs = { version = "0.3.5", default-features = false, optional = true }
+hnsw_rs = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
-tokio-test = "0.4.6"
-criterion = "0.8.2"
-dialoguer = "0.12.0"
-console = "0.16.6"
-chrono = "0.4.45"
-crossterm = "0.29.0"
-base64 = "0.23.1"
-tokio-postgres = "0.7.19"
-tokio-tungstenite = "0.30.0"
-wat = "1.264.0"
+tokio-test = "0.4"
+criterion = "0.8"
+dialoguer = "0.12"
+console = "0.16"
+chrono = "0.4"
+crossterm = "0.29"
+base64 = "0.23"
+tokio-postgres = "0.7"
+tokio-tungstenite = "0.30"
+wat = "1.264"
 # A dev-dependency on ITSELF (the pattern of `noosphere-guardiandb`): the fork's own
 # tests see `test-services` under `cargo nextest run --features encryption`, which is
 # what the `nextest-vendor` gate runs.
