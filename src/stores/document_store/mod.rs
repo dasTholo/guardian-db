@@ -46,6 +46,13 @@ pub const IMG_PREFIX: &str = "img/";
 /// of its own and scans run beside it, so a node reads up to this many times
 /// the calls in flight, and each call holds up to this many whole payloads
 /// beside what it keeps.
+///
+/// DIFFERENT blobs: within a call the same hash is never read twice at once
+/// (`by_blob`). iroh-blobs queues 32 commands per hash and answers the next
+/// one with `ResourceBusy` instead of letting it wait, so entries of equal
+/// content read side by side made a few overlapping calls fail over a blob the
+/// node holds. With one read per hash and call it takes more than 32 calls at
+/// once, as it did when a call read one blob after the other.
 const BLOB_READS_AT_ONCE: usize = 16;
 
 /// Local in-memory index that mirrors the iroh-docs document state.
@@ -179,13 +186,18 @@ impl DocumentStoreIndex {
 /// it survived the clear: the local-write race is as narrow as it was, not
 /// widened the way the swap widened it (`LI §10.9` finding 5).
 ///
-/// UP TO [`BLOB_READS_AT_ONCE`] FETCHES RUN AT ONCE (noosphere `SRA` §4), and
-/// every sentence above holds per key all the same: a key is written when ITS
-/// OWN fetch returns, whatever the others do, and is never held back until the
-/// rest are there. A fetch that fails costs its own key the new value and no
-/// other key anything. The order in which keys turn new is no longer the
-/// document's; nothing relied on it, a key occurs once in the snapshot. The
-/// local-write race keeps its shape and gets shorter with the refresh.
+/// UP TO [`BLOB_READS_AT_ONCE`] BLOBS ARE FETCHED AT ONCE (noosphere `SRA`
+/// §4), and none of them twice at once: keys that name the same content share
+/// one fetch, because the blob store refuses a read when too many ask for one
+/// blob (see the constant). Every sentence above holds per key with that one
+/// addition: a key is written when the fetch of ITS OWN blob returns, whatever
+/// the other blobs do, and is never held back until the rest are there. A fetch
+/// that fails costs the key it was made for the new value and no other key
+/// anything: the next key of that blob asks again. The order in which keys turn
+/// new is no longer the document's; nothing relied on it, a key occurs once in
+/// the snapshot. The local-write race keeps its shape and gets shorter over the
+/// whole refresh, though not for every key: the first ones now share the store
+/// with fifteen others.
 ///
 /// THE CALLER IS COVERED this time, which is the lesson `LI §9` paid for:
 /// the loop is `refresh_in_place`, which this function calls and the unit
@@ -262,31 +274,66 @@ where
     index.retain_keys(&live);
 
     // Unordered: whichever fetch returns next is inserted next. Nothing here
-    // waits on a neighbour, and nothing is collected first.
+    // waits on another blob, and nothing is collected first.
     let fetch = &fetch;
-    let held = snapshot
-        .into_iter()
-        .filter_map(|(key, hash)| Some((key, hash?)));
-    let mut fetches = stream::iter(held)
-        .map(|(key, hash)| async move { (key, fetch(hash).await) })
-        .buffer_unordered(BLOB_READS_AT_ONCE);
+    let blobs = by_blob(
+        snapshot
+            .into_iter()
+            .filter_map(|(key, hash)| Some((hash?, key))),
+    );
+    stream::iter(blobs)
+        .map(|(hash, keys)| async move {
+            let mut count = 0;
+            let mut keys = keys.into_iter();
+            while let Some(key) = keys.next() {
+                match fetch(hash.clone()).await {
+                    Ok(value) => {
+                        // Read once is read for every key left, which ends the loop.
+                        for sharing in keys.by_ref() {
+                            index.insert(sharing, value.clone());
+                            count += 1;
+                        }
+                        index.insert(key, value);
+                        count += 1;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to read content for key from iroh-docs, keeping its previous value: {:?}",
+                            e
+                        );
+                    }
+                }
+            }
+            count
+        })
+        .buffer_unordered(BLOB_READS_AT_ONCE)
+        .fold(0, |sum, count| std::future::ready(sum + count))
+        .await
+}
 
-    let mut count = 0;
-    while let Some((key, fetched)) = fetches.next().await {
-        match fetched {
-            Ok(value) => {
-                index.insert(key, value);
-                count += 1;
-            }
-            Err(e) => {
-                warn!(
-                    "Failed to read content for key from iroh-docs, keeping its previous value: {:?}",
-                    e
-                );
-            }
+/// The items of one refresh or scan under the blob they name, blobs in the
+/// order of their first item and items in the order given.
+///
+/// This is how one call never reads a blob twice at once
+/// ([`BLOB_READS_AT_ONCE`]): one future per blob takes its items one after the
+/// other. A read that fails costs the item it was made for and the next one
+/// asks again, as if each read alone; a read that succeeds answers all the items
+/// left, since a hash has one content. No item waits for a read of another
+/// future, so none holds one of the places while it waits.
+fn by_blob<H, T>(items: impl Iterator<Item = (H, T)>) -> Vec<(H, Vec<T>)>
+where
+    H: Clone + Eq + std::hash::Hash,
+{
+    let mut places: HashMap<H, usize> = HashMap::new();
+    let mut blobs: Vec<(H, Vec<T>)> = Vec::new();
+    for (hash, item) in items {
+        let place = *places.entry(hash.clone()).or_insert(blobs.len());
+        if place == blobs.len() {
+            blobs.push((hash, Vec::new()));
         }
+        blobs[place].1.push(item);
     }
-    count
+    blobs
 }
 
 /// Build the next map from `keys` and install it in ONE write.
@@ -1649,13 +1696,13 @@ impl GuardianDBDocumentStore {
             .filter(|entry| entry.content_len() > 0)
             .map(|entry| {
                 let key = String::from_utf8_lossy(entry.key()).to_string();
-                (key, (entry.content_hash(), entry.timestamp()))
+                (key, entry.content_hash(), entry.timestamp())
             })
             .collect();
         let found = scan_blobs(
             held,
-            |&(hash, _)| async move { self.client.cat_bytes(&hash.to_hex()).await },
-            |&(hash, _)| self.blob_is_local(hash),
+            |&hash| async move { self.client.cat_bytes(&hash.to_hex()).await },
+            |&hash| self.blob_is_local(hash),
             |key, stored| self.decode_value(key, stored),
             missing,
         )
@@ -1663,7 +1710,7 @@ impl GuardianDBDocumentStore {
 
         Ok(found
             .into_iter()
-            .map(|(key, (_, timestamp), bytes)| RawEntry {
+            .map(|(key, timestamp, bytes)| RawEntry {
                 key,
                 bytes,
                 timestamp,
@@ -1859,44 +1906,79 @@ where
 /// and `decode` are the store's `cat_bytes`, `blob_is_local` and
 /// `decode_value`. Each entry comes back with its key and its decoded bytes.
 ///
-/// Up to [`BLOB_READS_AT_ONCE`] entries are read at once (noosphere `SRA` §4);
-/// what comes OUT is in document order, whichever read returns first: the
-/// entries, the keys in `missing`, and the first error, of a read or of
-/// `decode`, which ends the scan and drops the reads still running. What a blob
-/// that does not read means is [`read_entry_blob`]'s decision alone.
-async fn scan_blobs<E, R, RF, L, LF, D>(
-    entries: Vec<(String, E)>,
+/// Up to [`BLOB_READS_AT_ONCE`] blobs are read at once (noosphere `SRA` §4),
+/// none of them twice at once ([`by_blob`]); what comes OUT is in document
+/// order, whichever read returns first: the entries, the keys in `missing`, and
+/// the first error, of a read or of `decode`, which ends the scan and drops the
+/// reads still running. What a blob that does not read means is
+/// [`read_entry_blob`]'s decision alone, asked for every entry until the blob
+/// has been read.
+async fn scan_blobs<H, E, R, RF, L, LF, D>(
+    entries: Vec<(String, H, E)>,
     read: R,
     is_local: L,
     decode: D,
     mut missing: Option<&mut Vec<String>>,
 ) -> Result<Vec<(String, E, Vec<u8>)>>
 where
-    R: Fn(&E) -> RF,
+    H: Clone + Eq + std::hash::Hash,
+    R: Fn(&H) -> RF,
     RF: std::future::Future<Output = Result<Vec<u8>>>,
-    L: Fn(&E) -> LF,
+    L: Fn(&H) -> LF,
     LF: std::future::Future<Output = Result<bool>>,
     D: Fn(&str, Vec<u8>) -> Result<Vec<u8>>,
 {
+    // What was found for each entry, at its place in the document.
+    let mut found: Vec<_> = entries.iter().map(|_| None).collect();
     let mut out = Vec::with_capacity(entries.len());
     let lossy = missing.is_some();
     let (read, is_local) = (&read, &is_local);
-    let mut reads = stream::iter(entries)
-        .map(|(key, entry)| async move {
-            // A list of its own per read: the loop below joins them in order.
-            let mut skipped = Vec::new();
-            let stored = read_entry_blob(
-                &key,
-                || read(&entry),
-                || is_local(&entry),
-                lossy.then_some(&mut skipped),
-            )
-            .await;
-            (key, entry, stored, skipped)
+    let places = entries.into_iter().enumerate();
+    let blobs = by_blob(places.map(|(at, (key, hash, entry))| (hash, (at, key, entry))));
+    let mut reads = stream::iter(blobs)
+        .map(|(hash, sharing)| async move {
+            let mut answers = Vec::with_capacity(sharing.len());
+            let mut sharing = sharing.into_iter();
+            while let Some((at, key, entry)) = sharing.next() {
+                // A list of its own per entry: the loop below joins them in order.
+                let mut skipped = Vec::new();
+                let stored = read_entry_blob(
+                    &key,
+                    || read(&hash),
+                    || is_local(&hash),
+                    lossy.then_some(&mut skipped),
+                )
+                .await;
+                if let Ok(Some(bytes)) = &stored {
+                    // Read once is read for every entry left, which ends the loop.
+                    answers.extend(sharing.by_ref().map(|(at, key, entry)| {
+                        (at, (key, entry, Ok(Some(bytes.clone())), Vec::new()))
+                    }));
+                }
+                // The scan ends at this entry, before any later one of the blob.
+                let ends = stored.is_err();
+                answers.push((at, (key, entry, stored, skipped)));
+                if ends {
+                    break;
+                }
+            }
+            answers
         })
         .buffered(BLOB_READS_AT_ONCE);
 
-    while let Some((key, entry, stored, skipped)) = reads.next().await {
+    for at in 0..found.len() {
+        // Blobs come in the order of their first entries, so the next one that
+        // returns is the one this entry waits for.
+        while found[at].is_none()
+            && let Some(answers) = reads.next().await
+        {
+            for (at, answer) in answers {
+                found[at] = Some(answer);
+            }
+        }
+        let (key, entry, stored, skipped) = found[at]
+            .take()
+            .expect("a blob answers all its entries up to the first error, which ends the scan");
         if let Some(missing) = missing.as_deref_mut() {
             missing.extend(skipped);
         }
@@ -2340,9 +2422,10 @@ mod tests {
         }
     }
 
-    /// The entries `0..n` of a scan, each keyed by its own number.
-    fn scan_entries_of(n: usize) -> Vec<(String, usize)> {
-        (0..n).map(|i| (i.to_string(), i)).collect()
+    /// The entries `0..n` of a scan, each keyed by its own number, which is
+    /// its content hash as well.
+    fn scan_entries_of(n: usize) -> Vec<(String, usize, usize)> {
+        (0..n).map(|i| (i.to_string(), i, i)).collect()
     }
 
     /// `decode` of a store without a codec.
@@ -2505,5 +2588,144 @@ mod tests {
             .await
             .expect_err("a held blob that never reads is an error, not a gap");
         assert!(err.to_string().contains("'3' is held but cannot be read"), "{err}");
+    }
+
+    /// Sixty entries `(key, hash)`: the first twenty name one blob, `0`, the
+    /// others one each.
+    fn sixty_of_which_twenty_share_a_blob() -> impl Iterator<Item = (String, usize)> {
+        (0..60).map(|i| (i.to_string(), if i < 20 { 0 } else { i }))
+    }
+
+    #[tokio::test]
+    async fn a_refresh_never_reads_one_blob_twice_at_once() {
+        // noosphere `SRA` §4: the blob store refuses a read of a blob that
+        // too many are asking for (`BLOB_READS_AT_ONCE`).
+        let index = DocumentStoreIndex::new();
+        let snapshot = sixty_of_which_twenty_share_a_blob()
+            .map(|(key, hash)| (key, Some(hash.to_string())))
+            .collect();
+        let (all, shared) = (&Inside::default(), &Inside::default());
+
+        let mut refresh = std::pin::pin!(refresh_in_place(&index, snapshot, |hash| async move {
+            if hash == "0" {
+                futures::join!(all.visit(), shared.visit());
+            } else {
+                all.visit().await;
+            }
+            Ok(hash.into_bytes())
+        }));
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        assert_eq!(all.peak(), 16, "twins that wait keep no other blob out");
+
+        assert_eq!(refresh.await, 60);
+        assert_eq!(shared.peak(), 1, "one blob, one read at a time");
+        assert_eq!(all.peak(), 16);
+        for (key, hash) in sixty_of_which_twenty_share_a_blob() {
+            let expected = Some(hash.to_string().into_bytes());
+            assert_eq!(index.get_value(&key), expected, "key {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_never_reads_one_blob_twice_at_once() {
+        let entries = sixty_of_which_twenty_share_a_blob()
+            .map(|(key, hash)| (key, hash, hash))
+            .collect();
+        let (all, shared) = (&Inside::default(), &Inside::default());
+
+        let mut scan = std::pin::pin!(scan_blobs(
+            entries,
+            |&hash| async move {
+                if hash == 0 {
+                    futures::join!(all.visit(), shared.visit());
+                } else {
+                    all.visit().await;
+                }
+                Ok(vec![hash as u8])
+            },
+            |_| std::future::ready(Ok(true)),
+            as_stored,
+            None,
+        ));
+        assert!(futures::poll!(scan.as_mut()).is_pending());
+        assert_eq!(all.peak(), 16, "twins that wait keep no other blob out");
+
+        let expected: Vec<_> = sixty_of_which_twenty_share_a_blob()
+            .map(|(key, hash)| (key, hash, vec![hash as u8]))
+            .collect();
+        assert_eq!(scan.await.unwrap(), expected);
+        assert_eq!(shared.peak(), 1, "one blob, one read at a time");
+        assert_eq!(all.peak(), 16);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_a_shared_blob_costs_only_the_key_it_was_made_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let index = DocumentStoreIndex::new();
+        for key in ["a", "b", "c", "d"] {
+            index.insert(key.to_string(), b"OLD".to_vec());
+        }
+        let snapshot = ["a", "b", "c", "d"].map(|key| (key.to_string(), Some("one".to_string())));
+        let reads = AtomicUsize::new(0);
+
+        let count = refresh_in_place(&index, snapshot.to_vec(), |_hash| {
+            let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+            std::future::ready(if first {
+                Err(GuardianError::Store("blob not local yet".to_string()))
+            } else {
+                Ok(b"NEW".to_vec())
+            })
+        })
+        .await;
+
+        assert_eq!(count, 3);
+        assert_eq!(index.get_value("a"), Some(b"OLD".to_vec()));
+        for key in ["b", "c", "d"] {
+            assert_eq!(index.get_value(key), Some(b"NEW".to_vec()), "key {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn entries_that_share_a_blob_keep_their_places_in_a_scan() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Entries 0, 2 and 4 name one blob, which is not there; 1 and 3 read.
+        // Then the shared blob arrives after the look for entry 0, held and
+        // unreadable, and entry 3 does not read either.
+        let scan = async |arrives: bool, missing: &mut Vec<String>| {
+            let looks = &AtomicUsize::new(0);
+            let hashes = [0, 1, 0, 3, 0].into_iter().enumerate();
+            scan_blobs(
+                hashes.map(|(i, hash)| (i.to_string(), hash, i)).collect(),
+                |&hash| {
+                    std::future::ready(if hash == 0 || (arrives && hash == 3) {
+                        Err(unreadable(hash))
+                    } else {
+                        Ok(vec![hash as u8])
+                    })
+                },
+                |&hash| {
+                    // The shared blob is held from the third look on.
+                    let looked = hash == 0 && looks.fetch_add(1, Ordering::SeqCst) >= 2;
+                    std::future::ready(Ok(arrives && (hash == 3 || looked)))
+                },
+                as_stored,
+                Some(missing),
+            )
+            .await
+        };
+
+        let mut missing = Vec::new();
+        let found = scan(false, &mut missing).await.unwrap();
+        let expected = [1, 3].map(|i: usize| (i.to_string(), i, vec![i as u8]));
+        assert_eq!(found, expected);
+        assert_eq!(missing, ["0", "2", "4"], "every key of the blob is named");
+
+        let err = scan(true, &mut Vec::new()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("'3' is held"),
+            "entry 3 stands before entry 4, whose blob is read with entry 0's: {err}"
+        );
     }
 }

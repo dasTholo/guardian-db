@@ -300,3 +300,39 @@ async fn set_hash_at_points_a_new_key_at_content_the_store_already_holds() {
     assert_eq!(entry.content_hash(), hash, "it names the existing content");
     assert_eq!(entry.content_len(), image.len() as u64);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_beside_each_other_read_a_blob_that_many_keys_share() {
+    // noosphere `SRA` §4: twenty keys of one content, read by sixteen scans
+    // at once. The blob store refuses a read when 32 commands for the same
+    // blob are queued: one read per scan stays below that, one per key failed
+    // over content the node holds. Every round takes new content: what was
+    // read once is answered by the cache.
+    let node = TestNode::new("scan-shared-blob").await.unwrap();
+    let docs = node.db.docs("scan-shared-blob", None).await.unwrap();
+    let (doc, author) = own_document(&node, &docs).await;
+    let willow = WillowDocs::new(node.iroh.backend().clone()).await.unwrap();
+
+    for round in 0..10u8 {
+        let content = vec![round; 300];
+        for i in 0..20 {
+            let key = format!("r{round}/{i:02}").into_bytes();
+            willow
+                .set_bytes(&doc, author, key, content.clone())
+                .await
+                .unwrap();
+        }
+
+        let scans: Vec<_> = (0..16)
+            .map(|_| {
+                let docs = docs.clone();
+                tokio::spawn(async move { docs.scan_raw(&format!("r{round}/")).await })
+            })
+            .collect();
+        for scan in scans {
+            let rows = scan.await.unwrap().expect("a held blob reads");
+            assert_eq!(rows.len(), 20);
+            assert!(rows.iter().all(|row| row.bytes == content));
+        }
+    }
+}
