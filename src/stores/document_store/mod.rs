@@ -17,6 +17,7 @@ use crate::traits::{
     StoreIndex, TracerWrapper,
 };
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use iroh_docs::{AuthorId, Capability, api::Doc, store::Query};
 use opentelemetry::trace::{TracerProvider, noop::NoopTracerProvider};
 use parking_lot::RwLock;
@@ -39,6 +40,13 @@ const WRITABLE_CACHE_KEY: &[u8] = b"_iroh_docs_doc_writable";
 /// [`GuardianDBDocumentStore::query`] skip every key under it, so an image
 /// never enters the RAM index and never reaches a JSON decode.
 pub const IMG_PREFIX: &str = "img/";
+
+/// How many blobs ONE index refresh or ONE prefix scan reads at the same time
+/// (noosphere `SRA` §4). Per call and not per node: every store has a refresh
+/// of its own and scans run beside it, so a node reads up to this many times
+/// the calls in flight, and each call holds up to this many whole payloads
+/// beside what it keeps.
+const BLOB_READS_AT_ONCE: usize = 16;
 
 /// Local in-memory index that mirrors the iroh-docs document state.
 ///
@@ -171,15 +179,26 @@ impl DocumentStoreIndex {
 /// it survived the clear: the local-write race is as narrow as it was, not
 /// widened the way the swap widened it (`LI §10.9` finding 5).
 ///
+/// UP TO [`BLOB_READS_AT_ONCE`] FETCHES RUN AT ONCE (noosphere `SRA` §4), and
+/// every sentence above holds per key all the same: a key is written when ITS
+/// OWN fetch returns, whatever the others do, and is never held back until the
+/// rest are there. A fetch that fails costs its own key the new value and no
+/// other key anything. The order in which keys turn new is no longer the
+/// document's; nothing relied on it, a key occurs once in the snapshot. The
+/// local-write race keeps its shape and gets shorter with the refresh.
+///
 /// THE CALLER IS COVERED this time, which is the lesson `LI §9` paid for:
 /// the loop is `refresh_in_place`, which this function calls and the unit
 /// gates call too, and `tests/doc_index_refresh.rs` runs the whole of this
-/// through `Store::load`. The rate in `local_net` was measured afterwards
-/// (root `LN §14.4`): 20 chain runs with this loop at the root's `5fddbbe`
-/// went 20 green, F4's 422 in 0 of 20 (3 and 4 of 20 at the two states
-/// before) and reader-side deletions after the restart in 7 of 20 runs (11
-/// of 16 before); with the F1 and F5 fixes on top, the acceptance series
-/// went 29 of 29 green, F4 in 0 of 29.
+/// through `Store::load`. The rate in `local_net` was measured for this loop
+/// while it still read one blob after the other (root `LN §14.4`): 20 chain
+/// runs at the root's `5fddbbe` went 20 green, F4's 422 in 0 of 20 (3 and 4
+/// of 20 at the two states before) and reader-side deletions after the
+/// restart in 7 of 20 runs (11 of 16 before); with the F1 and F5 fixes on
+/// top, the acceptance series went 29 of 29 green, F4 in 0 of 29. Those
+/// numbers say nothing about reads at once: that form answers to a series of
+/// its own over the same chain (`SRA` §8), and so does any other number of
+/// blobs.
 ///
 /// An [`IMG_PREFIX`] entry is raw image bytes, not a document: it is left
 /// out of the snapshot, so it never enters the RAM index and never reaches
@@ -242,10 +261,19 @@ where
         .collect();
     index.retain_keys(&live);
 
+    // Unordered: whichever fetch returns next is inserted next. Nothing here
+    // waits on a neighbour, and nothing is collected first.
+    let fetch = &fetch;
+    let held = snapshot
+        .into_iter()
+        .filter_map(|(key, hash)| Some((key, hash?)));
+    let mut fetches = stream::iter(held)
+        .map(|(key, hash)| async move { (key, fetch(hash).await) })
+        .buffer_unordered(BLOB_READS_AT_ONCE);
+
     let mut count = 0;
-    for (key, hash) in snapshot {
-        let Some(hash) = hash else { continue };
-        match fetch(hash).await {
+    while let Some((key, fetched)) = fetches.next().await {
+        match fetched {
             Ok(value) => {
                 index.insert(key, value);
                 count += 1;
@@ -1600,7 +1628,7 @@ impl GuardianDBDocumentStore {
     async fn scan_raw_entries(
         &self,
         prefix: &str,
-        mut missing: Option<&mut Vec<String>>,
+        missing: Option<&mut Vec<String>>,
     ) -> Result<Vec<RawEntry>> {
         let _entered = self.span.enter();
 
@@ -1616,33 +1644,31 @@ impl GuardianDBDocumentStore {
             )
             .await?;
 
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            if entry.content_len() == 0 {
-                continue;
-            }
-            let key = String::from_utf8_lossy(entry.key()).to_string();
-            let hash = entry.content_hash();
-            let hash_str = hash.to_hex();
-            let Some(stored) = read_entry_blob(
-                &key,
-                || self.client.cat_bytes(&hash_str),
-                || self.blob_is_local(hash),
-                missing.as_deref_mut(),
-            )
-            .await?
-            else {
-                continue;
-            };
-            let plaintext = self.decode_value(&key, stored)?;
-            out.push(RawEntry {
-                key,
-                bytes: plaintext,
-                timestamp: entry.timestamp(),
-            });
-        }
+        let held = entries
+            .iter()
+            .filter(|entry| entry.content_len() > 0)
+            .map(|entry| {
+                let key = String::from_utf8_lossy(entry.key()).to_string();
+                (key, (entry.content_hash(), entry.timestamp()))
+            })
+            .collect();
+        let found = scan_blobs(
+            held,
+            |&(hash, _)| async move { self.client.cat_bytes(&hash.to_hex()).await },
+            |&(hash, _)| self.blob_is_local(hash),
+            |key, stored| self.decode_value(key, stored),
+            missing,
+        )
+        .await?;
 
-        Ok(out)
+        Ok(found
+            .into_iter()
+            .map(|(key, (_, timestamp), bytes)| RawEntry {
+                key,
+                bytes,
+                timestamp,
+            })
+            .collect())
     }
 
     /// Whether the local blob store holds `hash` completely (the predicate of
@@ -1826,6 +1852,59 @@ where
         },
         Err(check) => Err(GuardianError::Other(format!("{e}; {check}"))),
     }
+}
+
+/// The loop of `GuardianDBDocumentStore::scan_raw_entries` without the node, as
+/// [`refresh_in_place`] is the loop of [`refresh_doc_index`]: `read`, `is_local`
+/// and `decode` are the store's `cat_bytes`, `blob_is_local` and
+/// `decode_value`. Each entry comes back with its key and its decoded bytes.
+///
+/// Up to [`BLOB_READS_AT_ONCE`] entries are read at once (noosphere `SRA` §4);
+/// what comes OUT is in document order, whichever read returns first: the
+/// entries, the keys in `missing`, and the first error, of a read or of
+/// `decode`, which ends the scan and drops the reads still running. What a blob
+/// that does not read means is [`read_entry_blob`]'s decision alone.
+async fn scan_blobs<E, R, RF, L, LF, D>(
+    entries: Vec<(String, E)>,
+    read: R,
+    is_local: L,
+    decode: D,
+    mut missing: Option<&mut Vec<String>>,
+) -> Result<Vec<(String, E, Vec<u8>)>>
+where
+    R: Fn(&E) -> RF,
+    RF: std::future::Future<Output = Result<Vec<u8>>>,
+    L: Fn(&E) -> LF,
+    LF: std::future::Future<Output = Result<bool>>,
+    D: Fn(&str, Vec<u8>) -> Result<Vec<u8>>,
+{
+    let mut out = Vec::with_capacity(entries.len());
+    let lossy = missing.is_some();
+    let (read, is_local) = (&read, &is_local);
+    let mut reads = stream::iter(entries)
+        .map(|(key, entry)| async move {
+            // A list of its own per read: the loop below joins them in order.
+            let mut skipped = Vec::new();
+            let stored = read_entry_blob(
+                &key,
+                || read(&entry),
+                || is_local(&entry),
+                lossy.then_some(&mut skipped),
+            )
+            .await;
+            (key, entry, stored, skipped)
+        })
+        .buffered(BLOB_READS_AT_ONCE);
+
+    while let Some((key, entry, stored, skipped)) = reads.next().await {
+        if let Some(missing) = missing.as_deref_mut() {
+            missing.extend(skipped);
+        }
+        let Some(stored) = stored? else { continue };
+        let decoded = decode(&key, stored)?;
+        out.push((key, entry, decoded));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2150,5 +2229,281 @@ mod tests {
             Some(b"LOCAL".to_vec()),
             "a key written during the refresh survives it"
         );
+    }
+
+    /// Counts who is inside a read, and the most that ever were.
+    #[derive(Default)]
+    struct Inside {
+        now: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Inside {
+        /// One read: in, once around the scheduler, out. Whoever else may
+        /// start is started before the first one leaves.
+        async fn visit(&self) {
+            use std::sync::atomic::Ordering;
+            let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.now.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// `n` closed gates; a read waits at its own until a permit is added.
+    fn closed_gates(n: usize) -> Vec<tokio::sync::Semaphore> {
+        (0..n).map(|_| tokio::sync::Semaphore::new(0)).collect()
+    }
+
+    /// A snapshot of the keys `0..n`, the content hash of each its own name,
+    /// and an index that holds an old value for every one of them.
+    fn a_snapshot_over_old_values(
+        n: usize,
+    ) -> (DocumentStoreIndex, Vec<(String, Option<String>)>) {
+        let index = DocumentStoreIndex::new();
+        for i in 0..n {
+            index.insert(i.to_string(), b"OLD".to_vec());
+        }
+        let snapshot = (0..n).map(|i| (i.to_string(), Some(i.to_string())));
+        (index, snapshot.collect())
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reads_up_to_sixteen_blobs_at_once_and_never_more() {
+        // noosphere `SRA` §4.
+        let (index, snapshot) = a_snapshot_over_old_values(40);
+        let inside = Inside::default();
+
+        let count = refresh_in_place(&index, snapshot, |_hash| async {
+            inside.visit().await;
+            Ok(b"NEW".to_vec())
+        })
+        .await;
+
+        assert_eq!(count, 40, "every key is read");
+        assert_eq!(inside.peak(), 16);
+    }
+
+    #[tokio::test]
+    async fn a_key_is_readable_while_the_fifteen_beside_it_still_wait() {
+        // noosphere `SRA` §4: a value is never collected until its
+        // neighbours are there — the half of the swap that measured worse
+        // (`refresh_doc_index`).
+        let (index, snapshot) = a_snapshot_over_old_values(16);
+        let gates = closed_gates(16);
+        let gates = &gates;
+
+        let mut refresh = std::pin::pin!(refresh_in_place(&index, snapshot, |hash| async move {
+            let _through = gates[hash.parse::<usize>().unwrap()].acquire().await.unwrap();
+            Ok(b"NEW".to_vec())
+        }));
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+        gates[7].add_permits(1);
+        assert!(futures::poll!(refresh.as_mut()).is_pending());
+
+        for i in 0..16 {
+            let expected = if i == 7 { b"NEW" } else { b"OLD" };
+            assert_eq!(
+                index.get_value(&i.to_string()),
+                Some(expected.to_vec()),
+                "key {i} while only the read of key 7 has returned"
+            );
+        }
+
+        for gate in gates {
+            gate.add_permits(1);
+        }
+        assert_eq!(refresh.await, 16);
+    }
+
+    #[tokio::test]
+    async fn one_failing_blob_among_sixteen_keeps_its_value_and_costs_no_other() {
+        let (index, snapshot) = a_snapshot_over_old_values(16);
+
+        let count = refresh_in_place(&index, snapshot, |hash| async move {
+            if hash == "7" {
+                Err(GuardianError::Store("blob not local yet".to_string()))
+            } else {
+                Ok(b"NEW".to_vec())
+            }
+        })
+        .await;
+
+        assert_eq!(count, 15);
+        for i in 0..16 {
+            let expected = if i == 7 { b"OLD" } else { b"NEW" };
+            assert_eq!(index.get_value(&i.to_string()), Some(expected.to_vec()), "key {i}");
+        }
+    }
+
+    /// The entries `0..n` of a scan, each keyed by its own number.
+    fn scan_entries_of(n: usize) -> Vec<(String, usize)> {
+        (0..n).map(|i| (i.to_string(), i)).collect()
+    }
+
+    /// `decode` of a store without a codec.
+    fn as_stored(_key: &str, stored: Vec<u8>) -> Result<Vec<u8>> {
+        Ok(stored)
+    }
+
+    fn unreadable(i: usize) -> GuardianError {
+        GuardianError::Other(format!("blob {i} does not read"))
+    }
+
+    #[tokio::test]
+    async fn a_scan_reads_up_to_sixteen_blobs_at_once_and_never_more() {
+        // noosphere `SRA` §4.
+        let inside = &Inside::default();
+        let found = scan_blobs(
+            scan_entries_of(40),
+            |_| async {
+                inside.visit().await;
+                Ok(b"BYTES".to_vec())
+            },
+            |_| std::future::ready(Ok(true)),
+            as_stored,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 40);
+        assert_eq!(inside.peak(), 16);
+    }
+
+    #[tokio::test]
+    async fn a_scan_answers_in_document_order_whatever_returns_first() {
+        // Every read waits until the one BEHIND it has finished; 1 and 4 are
+        // not local.
+        let gates = &closed_gates(6);
+        gates[5].add_permits(1);
+        let finished = &parking_lot::Mutex::new(Vec::new());
+        let mut missing = Vec::new();
+
+        let found = scan_blobs(
+            scan_entries_of(6),
+            |&i| async move {
+                let _through = gates[i].acquire().await.unwrap();
+                finished.lock().push(i);
+                if i > 0 {
+                    gates[i - 1].add_permits(1);
+                }
+                if i == 1 || i == 4 {
+                    Err(unreadable(i))
+                } else {
+                    Ok(vec![i as u8])
+                }
+            },
+            |_| std::future::ready(Ok(false)),
+            as_stored,
+            Some(&mut missing),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*finished.lock(), [5, 4, 3, 2, 1, 0], "the reads finish in reverse");
+        let expected = [0, 2, 3, 5].map(|i: usize| (i.to_string(), i, vec![i as u8]));
+        assert_eq!(found, expected);
+        assert_eq!(missing, ["1", "4"]);
+    }
+
+    #[tokio::test]
+    async fn a_scan_ends_with_the_first_error_in_document_order() {
+        // Entry 3 cannot fail before entry 7 has.
+        let seventh_failed = &tokio::sync::Semaphore::new(0);
+        let err = scan_blobs(
+            scan_entries_of(10),
+            |&i| async move {
+                match i {
+                    3 => {
+                        let _through = seventh_failed.acquire().await.unwrap();
+                        Err(unreadable(3))
+                    }
+                    7 => {
+                        seventh_failed.add_permits(1);
+                        Err(unreadable(7))
+                    }
+                    _ => Ok(b"BYTES".to_vec()),
+                }
+            },
+            |_| std::future::ready(Ok(false)),
+            as_stored,
+            None,
+        )
+        .await
+        .expect_err("without `missing` a blob that does not read ends the scan");
+        assert!(err.to_string().contains("blob 3 does not read"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_entry_that_does_not_decode_ends_a_scan_before_a_later_failed_read() {
+        // Decoding is part of the document order too: entry 2 is read but
+        // does not decode, entry 5 does not read.
+        let err = scan_blobs(
+            scan_entries_of(8),
+            |&i| {
+                std::future::ready(if i == 5 {
+                    Err(unreadable(5))
+                } else {
+                    Ok(b"BYTES".to_vec())
+                })
+            },
+            |_| std::future::ready(Ok(true)),
+            |key, stored| {
+                if key == "2" {
+                    Err(GuardianError::Store("entry 2 does not decode".to_string()))
+                } else {
+                    Ok(stored)
+                }
+            },
+            None,
+        )
+        .await
+        .expect_err("an entry that does not decode ends the scan");
+        assert!(err.to_string().contains("entry 2 does not decode"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_lossy_scan_skips_only_a_blob_that_is_not_there() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Entry 0 reads, 1 is not local, 2 is held and its first read fails,
+        // and in the second world 3 is held and never reads.
+        let scan = async |n: usize, missing: &mut Vec<String>| {
+            let reads_of_2 = &AtomicUsize::new(0);
+            scan_blobs(
+                scan_entries_of(n),
+                |&i| {
+                    let fails = match i {
+                        0 => false,
+                        2 => reads_of_2.fetch_add(1, Ordering::SeqCst) == 0,
+                        _ => true,
+                    };
+                    std::future::ready(if fails {
+                        Err(unreadable(i))
+                    } else {
+                        Ok(vec![i as u8])
+                    })
+                },
+                |&i| std::future::ready(Ok(i != 1)),
+                as_stored,
+                Some(missing),
+            )
+            .await
+        };
+
+        let mut missing = Vec::new();
+        let found = scan(3, &mut missing).await.unwrap();
+        let expected = [0, 2].map(|i: usize| (i.to_string(), i, vec![i as u8]));
+        assert_eq!(found, expected, "a held blob is read once more");
+        assert_eq!(missing, ["1"], "only a blob that is not local is missing");
+
+        let err = scan(4, &mut Vec::new())
+            .await
+            .expect_err("a held blob that never reads is an error, not a gap");
+        assert!(err.to_string().contains("'3' is held but cannot be read"), "{err}");
     }
 }
