@@ -45,7 +45,7 @@ pub const IMG_PREFIX: &str = "img/";
 /// (noosphere `SRA` §4). Per call and not per node: every store has a refresh
 /// of its own and scans run beside it, so a node reads up to this many times
 /// the calls in flight, and each call holds up to this many whole payloads
-/// beside what it keeps.
+/// beside what it keeps and, in a scan, one copy per entry that shares a blob.
 ///
 /// DIFFERENT blobs: within a call the same hash is never read twice at once
 /// (`by_blob`). iroh-blobs queues 32 commands per hash and answers the next
@@ -209,8 +209,9 @@ impl DocumentStoreIndex {
 /// restart in 7 of 20 runs (11 of 16 before); with the F1 and F5 fixes on
 /// top, the acceptance series went 29 of 29 green, F4 in 0 of 29. Those
 /// numbers say nothing about reads at once: that form answers to a series of
-/// its own over the same chain (`SRA` §8), and so does any other number of
-/// blobs.
+/// its own over the same chain (`SRA` §8). On 2026-12-25, with up to 16 blobs
+/// at once, 20 of 20 runs of `the_local_net_carries_gates_0_to_16` went green,
+/// 135 to 195 s each. Another number of blobs still needs a series of its own.
 ///
 /// An [`IMG_PREFIX`] entry is raw image bytes, not a document: it is left
 /// out of the snapshot, so it never enters the RAM index and never reaches
@@ -2693,13 +2694,13 @@ mod tests {
         // Entries 0, 2 and 4 name one blob, which is not there; 1 and 3 read.
         // Then the shared blob arrives after the look for entry 0, held and
         // unreadable, and entry 3 does not read either.
-        let scan = async |arrives: bool, missing: &mut Vec<String>| {
+        let scan = async |arrives: bool, reads: bool, decodes: bool, missing: &mut Vec<String>| {
             let looks = &AtomicUsize::new(0);
             let hashes = [0, 1, 0, 3, 0].into_iter().enumerate();
             scan_blobs(
                 hashes.map(|(i, hash)| (i.to_string(), hash, i)).collect(),
                 |&hash| {
-                    std::future::ready(if hash == 0 || (arrives && hash == 3) {
+                    std::future::ready(if hash == 0 || (!reads && hash == 3) {
                         Err(unreadable(hash))
                     } else {
                         Ok(vec![hash as u8])
@@ -2710,22 +2711,38 @@ mod tests {
                     let looked = hash == 0 && looks.fetch_add(1, Ordering::SeqCst) >= 2;
                     std::future::ready(Ok(arrives && (hash == 3 || looked)))
                 },
-                as_stored,
+                |key, stored| {
+                    if !decodes && key == "3" {
+                        Err(GuardianError::Store("entry 3 does not decode".to_string()))
+                    } else {
+                        Ok(stored)
+                    }
+                },
                 Some(missing),
             )
             .await
         };
 
         let mut missing = Vec::new();
-        let found = scan(false, &mut missing).await.unwrap();
+        let found = scan(false, true, true, &mut missing).await.unwrap();
         let expected = [1, 3].map(|i: usize| (i.to_string(), i, vec![i as u8]));
         assert_eq!(found, expected);
         assert_eq!(missing, ["0", "2", "4"], "every key of the blob is named");
 
-        let err = scan(true, &mut Vec::new()).await.unwrap_err();
+        let mut missing = Vec::new();
+        let err = scan(true, false, true, &mut missing).await.unwrap_err();
         assert!(
             err.to_string().contains("'3' is held"),
             "entry 3 stands before entry 4, whose blob is read with entry 0's: {err}"
         );
+        assert_eq!(missing, ["0", "2"], "nothing behind the error is named");
+
+        let mut missing = Vec::new();
+        let err = scan(true, true, false, &mut missing).await.unwrap_err();
+        assert!(
+            err.to_string().contains("entry 3 does not decode"),
+            "the decode error stands between entries 2 and 4 of one blob: {err}"
+        );
+        assert_eq!(missing, ["0", "2"]);
     }
 }
