@@ -49,6 +49,18 @@ pub use docs::WillowDocs;
 pub use gossip::EpidemicPubSub;
 pub use optimized_cache::OptimizedCache;
 
+/// How many streams a peer may hold open on a gossip connection, and with that how
+/// many topics a pair of nodes can share: iroh-gossip keeps one stream per topic open
+/// in each direction. QUIC's default is 100. The next topic then waits 15 s for a
+/// stream, and the whole connection closes, for every topic of the pair, again and
+/// again. The QUIC stack may hold back freed streams up to an eighth of the limit, so
+/// a pair can share about 448 topics. Both nodes need the limit.
+///
+/// The cost: a hostile peer can make this node buffer more, up to one stream window
+/// (1.25 MB by default) for each stream, so about 640 MB per connection instead of
+/// 125 MB.
+const MAX_GOSSIP_STREAMS_PER_PEER: u32 = 512;
+
 /// A handler from `ClientConfig::extra_protocols`, registered on the router.
 ///
 /// `Router::accept` takes a `Box<dyn DynProtocolHandler>` and a `Box` is not
@@ -757,6 +769,7 @@ impl IrohBackend {
         debug!("Initializing the Gossip protocol...");
         let gossip = Gossip::builder()
             .max_message_size(self.config.gossip.max_message_size)
+            .max_peer_streams(MAX_GOSSIP_STREAMS_PER_PEER)
             .spawn(endpoint.clone());
         {
             let mut gossip_lock = self.gossip.write().await;
