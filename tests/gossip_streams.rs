@@ -46,4 +46,7 @@ async fn a_peer_opens_more_gossip_streams_than_the_quic_default() {
             .expect("the connection stands");
         streams.push(stream);
     }
+    drop(streams);
+    b.shutdown().await.unwrap();
+    a.shutdown().await.unwrap();
 }

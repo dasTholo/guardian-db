@@ -56,9 +56,13 @@ pub use optimized_cache::OptimizedCache;
 /// again. The QUIC stack may hold back freed streams up to an eighth of the limit, so
 /// a pair can share about 448 topics. Both nodes need the limit.
 ///
-/// The cost: a hostile peer can make this node buffer more, up to one stream window
-/// (1.25 MB by default) for each stream, so about 640 MB per connection instead of
-/// 125 MB.
+/// The cost, per connection of a hostile peer:
+/// - iroh-gossip allocates the buffer of a message as soon as its length is announced,
+///   so a few bytes per stream take the streams times `GossipConfig::max_message_size`:
+///   about 540 MB at 1 MiB, but about 5.4 GB at the 10 MiB of
+///   `GossipConfig::production()`. Whoever uses that preset should lower the size.
+/// - Data really sent and not read yet takes up to one stream window (1.25 MB by
+///   default) for each stream: about 640 MB, instead of 125 MB at 100 streams.
 const MAX_GOSSIP_STREAMS_PER_PEER: u32 = 512;
 
 /// A handler from `ClientConfig::extra_protocols`, registered on the router.
